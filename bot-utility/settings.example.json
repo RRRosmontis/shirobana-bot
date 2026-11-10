@@ -1,0 +1,13 @@
+{
+  "tg_token": "",
+  "tg_proxy": "",
+  "admin": {
+    "tg": [],
+    "qq": []
+  },
+  "chat_mode": {
+    "default": "command",
+    "admin": "chat",
+    "group": "command"
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "hmail_admin_password": "",
+  "token": "",
+  "allowed_domains": ["example.com"]
+}

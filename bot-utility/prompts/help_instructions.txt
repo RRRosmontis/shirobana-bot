@@ -1,0 +1,2 @@
+用法: /memory 查看；/memory forget <编号> 忘掉；/memory entities 按标签；/memory entity <名字> 看关系；/memory lore 看设定。
+.chat <on|off> 用于管理员开关聊天模块。

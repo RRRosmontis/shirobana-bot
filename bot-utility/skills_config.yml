@@ -1,0 +1,12 @@
+# Read-only language Agent Skills. No bundled skills or executable capabilities.
+# Only explicitly allowlisted directories under skills/ can be loaded.
+enabled: true
+allowlist: []
+always: []
+scenes: {}
+limits:
+  body_bytes: 32768
+  reference_bytes: 16384
+  max_skills: 3
+  max_rounds: 2
+  max_tokens: 12000
