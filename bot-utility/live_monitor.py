@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import threading
+import time
 from flask import Flask, request
 
 app = Flask(__name__)
@@ -25,7 +26,9 @@ SITE_LABEL = {"1": "主站", "2": "副站"}
 # and proxy/frp setup stay unchanged. Missing configuration fails closed.
 SRS_CALLBACK_SECRET = os.environ.get(
     "BOT_SRS_CALLBACK_SECRET", os.environ.get("SRS_CALLBACK_SECRET", ""))
-_live_sessions = set()       # (site, room_id) currently publishing
+# (site, room_id) -> 本次开播开始时间。上游结束回调丢失时，超过上限后允许重新通知。
+LIVE_SESSION_MAX_SECONDS = 12 * 3600
+_live_sessions = {}
 _live_sessions_lock = threading.Lock()
 _auth_warning = False
 
@@ -242,18 +245,24 @@ def _callback_room_id(data):
 
 
 def _begin_live_session(site, room_id):
-    """Atomically deduplicate repeated on_publish for one active session."""
+    """Atomically deduplicate repeated on_publish for one active session.
+
+    A missing on_unpublish must not suppress every future stream for the room;
+    sessions older than LIVE_SESSION_MAX_SECONDS are treated as stale.
+    """
     key = (str(site), str(room_id))
+    now = time.time()
     with _live_sessions_lock:
-        if key in _live_sessions:
+        started = _live_sessions.get(key)
+        if started is not None and now - started < LIVE_SESSION_MAX_SECONDS:
             return False
-        _live_sessions.add(key)
+        _live_sessions[key] = now
         return True
 
 
 def _end_live_session(site, room_id):
     with _live_sessions_lock:
-        _live_sessions.discard((str(site), str(room_id)))
+        _live_sessions.pop((str(site), str(room_id)), None)
 
 
 def _handle_on_publish(site):
@@ -300,9 +309,18 @@ def internal_notify():
     site = str(data.get("site", "")).strip()
     title = str(data.get("title", ""))
     nickname = str(data.get("nickname", ""))
+    action = str(data.get("action") or "publish").strip().lower()
     if not room_id or site not in ("1", "2"):
         return '{"code": 1, "msg": "bad params"}'
+    if action == "unpublish":
+        _end_live_session(site, room_id)
+        print(f"[live_monitor] internal_unpublish room={room_id} site={site} session_cleared=True")
+        return '{"code": 0}'
+    if action != "publish":
+        return '{"code": 1, "msg": "bad action"}'
     if not _begin_live_session(site, room_id):
+        print(f"[live_monitor] internal_notify duplicate active session room={room_id} site={site}; "
+              "waiting for unpublish or session expiry")
         return '{"code": 0}'
     records = _load_records()
     room_follows = records.get("follows", {}).get(room_id, [])
