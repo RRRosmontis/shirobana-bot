@@ -1066,11 +1066,15 @@ class GinkgoManualSigninTest(unittest.TestCase):
         chosen = ginkgostu._latest_signin_activity([self.item("B2", 2, self.URL1)])
         self.assertEqual(chosen["signin_activity_key"], "S101")
 
-    def test_same_signin_id_different_message_uuid_is_one_job(self):
+    def test_same_signin_id_is_one_job_without_message_discovery(self):
         first = ginkgostu._validated_signin_item(self.item("Bfirst", 1, self.URL1))
         second = ginkgostu._validated_signin_item(self.item("Bsecond", 2, self.URL1))
         data = {"auto_sign_in": True}
-        delivery.discover(data, [first, second], lambda item: "n", now=1)
+        delivery.enqueue_signin(data, first, "auto", now=1)
+        delivery.enqueue_signin(data, second, "auto", now=2)
+        self.assertEqual(list(data["signin_jobs"]), ["S101"])
+        # 互动消息不再触发签到。
+        delivery.discover(data, [first, second], lambda item: "n", now=3)
         self.assertEqual(list(data["signin_jobs"]), ["S101"])
 
     @unittest.skip("upstream HTTP fallback removed in merged ginkgostu.py")
@@ -1249,32 +1253,90 @@ class GinkgoSignCommandTest(unittest.TestCase):
         ginkgostu.STATE_DIR, ginkgostu.PUSH_LOG = self.saved
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_command_only_fetches_messages_and_enqueues_without_real_signin(self):
+    def _activity_fixture(self, *, start=None, end=None, sign_time=""):
+        from datetime import datetime, timedelta
+        now = datetime.now(ginkgostu.TZ8)
+        start = start or now - timedelta(minutes=1)
+        end = end or now + timedelta(hours=1)
+        activity = {
+            "id": 70703, "title": "十三周签到", "type": 1,
+            "startTime": start.strftime("%Y-%m-%d %H:%M:%S"),
+            "endTime": end.strftime("%Y-%m-%d %H:%M:%S"),
+            "signTime": sign_time, "delStatus": 0,
+        }
+        session = {
+            "courseNo": "25363872", "courseSeq": "02", "weekTimeId": 2134383,
+            "courseName": "金融学", "start_at": start.timestamp(),
+            "end_at": end.timestamp(),
+        }
+        return ginkgostu.activity_item(activity, session), activity, session
+
+    def test_command_uses_schedule_and_enqueues_without_real_signin(self):
         ch = FakeChannel("tg")
-        valid = GinkgoManualSigninTest.item("Bcmd", 20, GinkgoManualSigninTest.URL1)
+        item, activity, session = self._activity_fixture()
         with mock.patch.object(ginkgostu, "get_session", return_value=object()), \
-                mock.patch.object(ginkgostu, "fetch_all", return_value=([], [valid])) as fetched, \
+                mock.patch.object(ginkgostu, "find_manual_signin",
+                                  return_value=(item, activity, session)), \
+                mock.patch.object(ginkgostu, "fetch_all") as fetched, \
                 mock.patch.object(ginkgostu, "call_sign_in_api") as signer:
             asyncio.run(ginkgostu._cmd_sign(ch, "private", 123, 98765))
-        self.assertEqual(fetched.call_count, 1)
+        fetched.assert_not_called()
         signer.assert_not_called()
         state = delivery.AccountStore(self.tmp).load(self.ACCOUNT)
-        job = state["signin_jobs"]["S101"]
+        job = state["signin_jobs"]["S70703"]
         self.assertEqual(job["source"], "manual")
         self.assertEqual(job["attempts"], 0)
         self.assertFalse(state["auto_sign_in"])
+        self.assertIn("课程：金融学", ch.sent[-1][2])
         self.assertIn("标题：", ch.sent[-1][2])
         self.assertIn("签到类型：数字码签到", ch.sent[-1][2])
-        self.assertIn(GinkgoManualSigninTest.URL1, ch.sent[-1][2])
+        self.assertIn("/course/detail/25363872/02/2134383/signin/70703/1",
+                      ch.sent[-1][2])
 
     def test_command_reports_no_activity(self):
         ch = FakeChannel("tg")
         with mock.patch.object(ginkgostu, "get_session", return_value=object()), \
-                mock.patch.object(ginkgostu, "fetch_all", return_value=([], [])), \
+                mock.patch.object(ginkgostu, "find_manual_signin",
+                                  return_value=(None, None, None)), \
+                mock.patch.object(ginkgostu, "fetch_all") as fetched, \
+                mock.patch.object(ginkgostu, "call_sign_in_api") as signer:
+            asyncio.run(ginkgostu._cmd_sign(ch, "private", 123, 98765))
+        fetched.assert_not_called()
+        signer.assert_not_called()
+        self.assertEqual(ch.sent[-1][2], "当前课程没有可签到活动")
+
+    def test_command_reports_signed_without_creating_job(self):
+        from datetime import datetime, timedelta
+        ch = FakeChannel("tg")
+        now = datetime.now(ginkgostu.TZ8)
+        item, activity, session = self._activity_fixture(
+            start=now - timedelta(hours=2), end=now - timedelta(hours=1),
+            sign_time=(now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"))
+        with mock.patch.object(ginkgostu, "get_session", return_value=object()), \
+                mock.patch.object(ginkgostu, "find_manual_signin",
+                                  return_value=(item, activity, session)), \
                 mock.patch.object(ginkgostu, "call_sign_in_api") as signer:
             asyncio.run(ginkgostu._cmd_sign(ch, "private", 123, 98765))
         signer.assert_not_called()
-        self.assertEqual(ch.sent[-1][2], "没有找到可签到活动")
+        self.assertIn("状态：已签到", ch.sent[-1][2])
+        state = delivery.AccountStore(self.tmp).load(self.ACCOUNT)
+        self.assertEqual(state.get("signin_jobs", {}), {})
+
+    def test_command_reports_ended_without_creating_job(self):
+        from datetime import datetime, timedelta
+        ch = FakeChannel("tg")
+        now = datetime.now(ginkgostu.TZ8)
+        item, activity, session = self._activity_fixture(
+            start=now - timedelta(hours=2), end=now - timedelta(hours=1))
+        with mock.patch.object(ginkgostu, "get_session", return_value=object()), \
+                mock.patch.object(ginkgostu, "find_manual_signin",
+                                  return_value=(item, activity, session)), \
+                mock.patch.object(ginkgostu, "call_sign_in_api") as signer:
+            asyncio.run(ginkgostu._cmd_sign(ch, "private", 123, 98765))
+        signer.assert_not_called()
+        self.assertIn("状态：签到已结束", ch.sent[-1][2])
+        state = delivery.AccountStore(self.tmp).load(self.ACCOUNT)
+        self.assertEqual(state.get("signin_jobs", {}), {})
 
     def test_manual_job_runs_with_auto_off(self):
         state = delivery.AccountStore(self.tmp).load(self.ACCOUNT)

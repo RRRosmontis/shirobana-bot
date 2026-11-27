@@ -20,7 +20,7 @@ SERVICES = (
     Service("mail", "邮件", "绑定邮箱、读取邮件、发送邮件和接收新邮件通知"),
     Service("akaros_mail", "Akaros 邮件", "使用白花 Akaros 邮箱收发邮件"),
     Service("live", "直播", "关注直播间并接收开播通知"),
-    Service("ginkgo", "白果云", "课程通知、手动签到和自动签到"),
+    Service("ginkgo", "白果云", "课程通知、课程表签到和自动签到"),
     Service("schedule", "定时提醒", "创建一次性或重复定时任务，并查看或取消"),
     Service("notebook", "备忘录与待办", "长期保存笔记，并管理带期限的个人约定"),
     Service("my", "身份与设置", "管理统一身份、平台绑定和推送开关"),

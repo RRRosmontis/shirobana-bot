@@ -14,12 +14,11 @@
 #   .ginkgo bind <账号> <密码>       绑定账号（成功后返回学生姓名）
 #   .ginkgo unbind [账号]            解绑账号
 #   .ginkgo status                  查看绑定账号与开关状态
-#   .ginkgo sign                    强制执行最新有效签到活动
+#   .ginkgo sign                    从当前课程表查询并执行签到
 #   .ginkgo notice <int>            查看最新 N 条通知（两类合并）
-#   .ginkgo notice <on|off>         开关通知推送（关闭且自动签到也关时停止轮询；
-#                                   仅开自动签到时只在 10 秒档时段轮询；两个都关则
-#                                   只每天 11:55 / 23:55 保活探活一次）
-#   .ginkgo auto-sign-in <on|off>   开关自动签到
+#   .ginkgo notice <on|off>         开关通知推送（通知与自动签到都关时停止常规轮询；
+#                                   两个都关则只每天 11:55 / 23:55 保活探活一次）
+#   .ginkgo auto-sign-in <on|off>   开关自动签到（课程表每 10 秒检查当前课程）
 #
 # 状态：本目录下 ginkgostu/<学号>.json（账号密码明文保存，按需求）
 # 依赖：requests；AES-128 为自带纯 Python 实现（不引入第三方加密库）
@@ -42,8 +41,11 @@
 # 取数（请求头带 token，可附随机 fingerprint）：
 #   通知类:  GET  /student/message/getMessageAll?pageSize=20&pageNo=1&readFlag=0   （0=全部）
 #   互动消息: POST /student/busiMessage/list   body {}                            （空=全部，含已读）
-# 自动签到：进程内直接跑 SSO 登录 + getSignInInfo + InTheSign（签到代码源自
-#   hk openapi 后端 ginkgo_sign_in.py 的移植，与本文件轮询登录共用 AES/SSO 实现）。
+# 课程表:  GET  /student/currentDate
+#          GET  /student/queryCourseList?weekNo=<周>&courseNo=&courseSeq=
+# 签到活动: POST /student/signIn/getStuSignInList  （表单 weekTimeId=<id>）
+# 自动/手动签到统一走：课程表 -> 当前课程 weekTimeId -> 活动列表 -> 拼签到 URL
+#   -> 现有 getSignInInfo + InTheSign（与旧消息 URL 共用同一套提交函数）。
 import asyncio
 import base64
 import copy
@@ -419,6 +421,13 @@ def finish_job(data, key, ok, reason, payload=None, status=None):
     audit(data, "signin_finished", key, status=job["status"],
           source=signin_source(job), run_id=job.get("run_id"),
           attempts=job.get("attempts", 0), reason=str(reason))
+    item = job.get("item") if isinstance(job.get("item"), dict) else {}
+    ginkgo_log("signin_finished", "INFO" if ok else "WARN",
+               account=data.get("account"), key=key, status=job["status"],
+               source=signin_source(job), run_id=job.get("run_id"),
+               attempts=job.get("attempts", 0), activity_id=item.get("id"),
+               course=item.get("courseName"), type=item.get("signin_type"),
+               link=item.get("link"), reason=reason)
 
 
 def cancel_signins(data, reason, source=None):
@@ -453,18 +462,13 @@ def discover(data, items, notice_text, now=None):
         key = str(item.get("key") or "")
         if not key or key in seen:
             continue
-        # 只给本轮确实被消费的消息记 seen：通知推送关时不消费通知、
-        # 自动签到关时不消费签到活动（与 keepalive 不写水位、commit 守卫
-        # "don't consume disabled arrivals" 同一约定）；否则开关重新打开后，
-        # 关闭期间到达的消息会因已记 seen 而永远不补推。
+        # 只给本轮确实被消费的消息记 seen：通知推送关时不消费通知
+        # （与 keepalive 不写水位、commit 守卫 "don't consume disabled arrivals"
+        # 同一约定）；否则开关重新打开后，关闭期间到达的消息会因已记 seen 而永远不补推。
+        # 签到活动现在由课程表轮询发现，互动消息不再触发签到。
         consumed = False
         if data.get("notice_push"):
             enqueue(data, "notice:" + key, "notice", notice_text(item), now)
-            consumed = True
-        if (data.get("auto_sign_in") and item.get("kind") == "busi"
-                and "签到" in str(item.get("text") or "")
-                and item.get("signin_activity_key")):
-            enqueue_signin(data, item, "auto", now)
             consumed = True
         if not consumed:
             continue
@@ -596,6 +600,9 @@ def complete_signin(data, key, claim_id, message, payload, now=None):
         enqueue_retry_receipt(data, key, row, reason, row["attempts"], now)
         audit(data, "signin_retry", key, attempts=row["attempts"],
               next_attempt_at=row["next_attempt_at"], reason=reason)
+        ginkgo_log("signin_retry_scheduled", "WARN", account=data.get("account"),
+                   key=key, attempts=row["attempts"], reason=reason,
+                   next_attempt_at=_fmt_ts(row["next_attempt_at"]))
 
 
 class AccountStore:
@@ -820,19 +827,30 @@ def commit_sign_in(sess, token, sign_in_id, batch_no, referer, code):
             headers=headers,
         )
     except (requests.RequestException, UpstreamError) as e:
+        ginkgo_log("signin_commit_http_error", "ERROR", signInId=sign_in_id,
+                   error=type(e).__name__)
         return False, "request to InTheSign failed: %s" % safe_error(e), None
 
     if r.status_code != 200:
+        ginkgo_log("signin_commit_http", "WARN", signInId=sign_in_id,
+                   http_status=r.status_code, success=False)
         return False, "InTheSign returned HTTP %d" % r.status_code, None
 
     try:
         j = r.json()
     except ValueError:
+        ginkgo_log("signin_commit_non_json", "WARN", signInId=sign_in_id,
+                   http_status=r.status_code)
         return False, "InTheSign returned non-JSON", None
 
     if not isinstance(j, dict):
+        ginkgo_log("signin_commit_bad_json", "WARN", signInId=sign_in_id,
+                   http_status=r.status_code)
         return False, "Malformed InTheSign response", None
     api_code = str(j.get("code", ""))
+    ginkgo_log("signin_commit_http", "INFO" if api_code == "2000" else "WARN",
+               signInId=sign_in_id, http_status=r.status_code, api_code=api_code,
+               api_message=j.get("message"), success=(api_code == "2000"))
     if api_code == "2000":
         return True, "accepted", j
     # Do not echo untrusted server messages/codes: they may contain credentials.
@@ -845,6 +863,10 @@ def fetch_sign_in_info(username, password, course_url, do_commit=True, sess=None
     sign_in_id = route["signInId"]
     batch_no = route.get("batchNo")
     owns_session = sess is None or not token
+    ginkgo_log("signin_fetch_start", account=username, signInId=sign_in_id,
+               type=route.get("type"), weekTimeId=route.get("weekTimeId"),
+               do_commit=do_commit, avoid_duplicate=avoid_duplicate,
+               link=course_url)
 
     try:
         if owns_session:
@@ -877,8 +899,17 @@ def fetch_sign_in_info(username, password, course_url, do_commit=True, sess=None
         except (TypeError, ValueError):
             raise UpstreamError("Malformed sign-in type") from None
         type_name = signin_type_label(signin_type)
+        ginkgo_log("signin_info", account=username, signInId=sign_in_id,
+                   type=signin_type, typeName=type_name, title=model.get("title"),
+                   status=data.get("signStatus"), signTime=data.get("signTime"),
+                   code_present=bool(code), start=model.get("startTime"),
+                   end=model.get("endTime"), model_id=model.get("id"),
+                   weekTimeId=model.get("weekTimeId"))
 
         if signin_type == 1 and (code is None or code == ""):
+            ginkgo_log("signin_no_code", "WARN", account=username,
+                       signInId=sign_in_id, type=signin_type,
+                       title=model.get("title"), weekTimeId=model.get("weekTimeId"))
             raise NoSignInCodeError("数字码签到未配置签到码")
         if signin_type == 2:
             code = ""
@@ -907,6 +938,12 @@ def fetch_sign_in_info(username, password, course_url, do_commit=True, sess=None
                     sess, token, sign_in_id, batch_no, course_url, code
                 )
                 result["commit"] = {"success": ok, "message": reason}
+            ginkgo_log("signin_commit",
+                       "INFO" if result["commit"].get("success") is True else "WARN",
+                       account=username, signInId=sign_in_id, type=signin_type,
+                       title=model.get("title"), weekTimeId=model.get("weekTimeId"),
+                       success=result["commit"].get("success"),
+                       reason=result["commit"].get("message"))
 
         return result
     finally:
@@ -937,6 +974,12 @@ HTTP_TIMEOUT = 25
 PAGE_SIZE = 20            # 单类单次抓取条数
 LIST_MAX = 20             # .ginkgo notice <int> 上限
 PUSH_MAX = 5              # 单轮最多逐条推送的新消息数
+# 课程表驱动签到：10 秒检查一次当前课程；课程表本身缓存 5 分钟。
+SIGNIN_POLL_SECONDS = 10
+SIGNIN_PRE_MARGIN = 30 * 60
+SIGNIN_POST_MARGIN = 30 * 60
+SCHEDULE_CACHE_SECONDS = 300
+SCHEDULE_RETRY_SECONDS = 60
 # 去重账本 seen_keys 有意保持"精确且不截断"：它是唯一能阻止旧消息被重新当成
 # 新消息推送的凭据（通知接口只回最新 20 条，实际增长很慢）。
 ACCOUNT_CACHE_SECONDS = 5
@@ -947,6 +990,57 @@ RATE_LIMIT_COOLDOWN = 1800     # 触发限流后的建议冷却时间（秒）
 TZ8 = timezone(timedelta(hours=8))
 
 _requests_log_silenced = False
+SIGNIN_LOG_MAX = 8 * 1024 * 1024
+SIGNIN_LOG_KEEP = 3
+_signin_log_lock = threading.Lock()
+
+
+def _log_path():
+    return os.path.join(STATE_DIR, "signin.log")
+
+
+def _log_text(value, limit=500):
+    if value is None:
+        return ""
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"(?i)\b(password|passwd|token|authorization|signincode)\b"
+                  r"\s*[=:]\s*[^\s&,;]+", r"\1=<redacted>", text)
+    return text[:limit]
+
+
+def ginkgo_log(event, level="INFO", **fields):
+    """结构化签到日志：JSON Lines；默认写 signin.log，WARN/ERROR 同步 stdout。
+
+    绝不记录 password/token/完整签到码/原始响应体；只记录定位问题所需的
+    账号、课程、weekTimeId、活动 id/type、状态、尝试次数、HTTP/API 状态和脱敏原因。
+    """
+    record = {
+        "ts": datetime.now(TZ8).strftime("%Y-%m-%d %H:%M:%S"),
+        "event": event,
+        "level": level,
+    }
+    for key, value in fields.items():
+        if value is None:
+            continue
+        record[key] = _log_text(value)
+    line = json.dumps(record, ensure_ascii=False, default=str)
+    try:
+        with _signin_log_lock:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            path = _log_path()
+            if os.path.exists(path) and os.path.getsize(path) > SIGNIN_LOG_MAX:
+                for index in range(SIGNIN_LOG_KEEP, 0, -1):
+                    old = path + ".%d" % index
+                    new = path + ".%d" % (index + 1)
+                    if os.path.exists(old):
+                        os.replace(old, new)
+                os.replace(path, path + ".1")
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except OSError:
+        pass
+    if level in ("WARN", "ERROR"):
+        print("[ginkgo][%s] %s" % (event, line[:1200]))
 
 
 # ==================== 纯 Python AES-128（取自 openapi ginkgostu_sign_in 服务，验证过） ====================
@@ -1401,8 +1495,12 @@ def login(account, password):
         token = data.get("token")
         if not token:
             raise UpstreamError("authLogin 未返回 token")
-        return sess, token, (data.get("studentName") or "").strip()
-    except BaseException:
+        name = (data.get("studentName") or "").strip()
+        ginkgo_log("login_ok", account=account, student_name=name)
+        return sess, token, name
+    except BaseException as exc:
+        ginkgo_log("login_failed", "ERROR", account=account,
+                   error=type(exc).__name__, detail=_failure_detail(exc, "登录失败"))
         try:
             sess.close()
         except Exception:
@@ -1499,13 +1597,18 @@ def _need_relogin(r, payload):
     return False
 
 
-def _api_request(sess, method, path, params, body):
+def _api_request(sess, method, path, params, body, form=False):
     req, token = sess.ensure()
     headers = _api_headers(token)
     if method == "GET":
         return req.get(GINKGO + path, params=params, headers=headers, timeout=HTTP_TIMEOUT)
-    headers["Content-Type"] = "application/json"
-    return req.post(GINKGO + path, data=json.dumps(body if body is not None else {}),
+    if form:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        payload = body if body is not None else {}
+    else:
+        headers["Content-Type"] = "application/json"
+        payload = json.dumps(body if body is not None else {})
+    return req.post(GINKGO + path, data=payload,
                     headers=headers, timeout=HTTP_TIMEOUT)
 
 
@@ -1513,8 +1616,8 @@ def _check_limited(r, what):
     return check_response(r, what)
 
 
-def _call(sess, method, path, params=None, body=None, what="接口"):
-    r = _api_request(sess, method, path, params, body)
+def _call(sess, method, path, params=None, body=None, what="接口", form=False):
+    r = _api_request(sess, method, path, params, body, form=form)
     _check_limited(r, what)
     payload = _safe_json(r, what)
     if _looks_rate_limited(None, payload):
@@ -1522,7 +1625,7 @@ def _call(sess, method, path, params=None, body=None, what="接口"):
                                % (what, payload.get("message") or payload.get("code")))
     if _need_relogin(r, payload):
         sess.refresh()
-        r = _api_request(sess, method, path, params, body)
+        r = _api_request(sess, method, path, params, body, form=form)
         _check_limited(r, what)
         payload = _safe_json(r, what)
         if _looks_rate_limited(None, payload):
@@ -1532,6 +1635,422 @@ def _call(sess, method, path, params=None, body=None, what="接口"):
         raise UpstreamError("%s 返回 code=%s message=%s"
                             % (what, payload.get("code"), payload.get("message")))
     return payload
+
+
+# ==================== 课程表驱动签到 ====================
+# 当前学期 -> 本周课程表 -> 当前课程 -> getStuSignInList。
+# 课程表缓存 5 分钟；活动接口只在当前课程窗口内调用。
+_schedule_cache = {}
+_schedule_cache_lock = threading.Lock()
+
+
+def _schedule_time(day_text, hhmm):
+    try:
+        day = datetime.strptime(str(day_text or "").strip(), "%Y%m%d")
+        hour, minute = [int(x) for x in str(hhmm or "").strip().split(":")[:2]]
+        return day.replace(hour=hour, minute=minute, tzinfo=TZ8)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_schedule_session(day, raw):
+    if not isinstance(day, dict) or not isinstance(raw, dict):
+        return None
+    week_time_id = raw.get("weekTimeId")
+    course_no = str(raw.get("courseNo") or "").strip()
+    course_seq = str(raw.get("courseSeq") or "").strip()
+    if week_time_id in (None, "") or not course_no or not course_seq:
+        return None
+    start = _schedule_time(day.get("date"), raw.get("beginTime"))
+    end = _schedule_time(day.get("date"), raw.get("endTime"))
+    if start is None or end is None or end <= start:
+        return None
+    try:
+        week_time_id = int(week_time_id)
+    except (TypeError, ValueError):
+        return None
+    return {
+        "date": str(day.get("date") or ""),
+        "courseNo": course_no,
+        "courseSeq": course_seq,
+        "weekTimeId": week_time_id,
+        "courseId": str(raw.get("courseId") or ""),
+        "courseName": _clip(str(raw.get("courseName") or "").strip(), 120),
+        "teacherName": str(raw.get("teacherName") or "").strip(),
+        "address": str(raw.get("address") or "").strip(),
+        "section": str(raw.get("section") or "").strip(),
+        "weekNo": str(raw.get("weekNo") or "").strip(),
+        "beginTime": str(raw.get("beginTime") or "").strip(),
+        "endTime": str(raw.get("endTime") or "").strip(),
+        "start_at": start.timestamp(),
+        "end_at": end.timestamp(),
+    }
+
+
+def fetch_current_term(sess):
+    started = time.monotonic()
+    try:
+        payload = _call(sess, "GET", "/student/currentDate", what="当前学期")
+        data = payload.get("data")
+        if not isinstance(data, dict) or data.get("theWeek") in (None, ""):
+            raise UpstreamError("当前学期返回结构异常")
+    except Exception as exc:
+        ginkgo_log("schedule_term_failed", "ERROR",
+                   error=type(exc).__name__, detail=_failure_detail(exc, "当前学期失败"))
+        raise
+    ginkgo_log("schedule_term_ok", week=data.get("theWeek"),
+               today=data.get("today"), startDate=data.get("startDate"),
+               duration_ms=int((time.monotonic() - started) * 1000))
+    return data
+
+
+def fetch_week_sessions(sess, week_no):
+    started = time.monotonic()
+    try:
+        payload = _call(sess, "GET", "/student/queryCourseList",
+                        params={"weekNo": str(week_no), "courseNo": "", "courseSeq": ""},
+                        what="课程表")
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            raise UpstreamError("课程表返回结构异常")
+    except Exception as exc:
+        ginkgo_log("schedule_week_failed", "ERROR", week=week_no,
+                   error=type(exc).__name__, detail=_failure_detail(exc, "课程表失败"))
+        raise
+    sessions = []
+    for week in rows:
+        if not isinstance(week, dict):
+            continue
+        for day in week.get("dayList") or []:
+            if not isinstance(day, dict):
+                continue
+            for raw in day.get("courseList") or []:
+                session = _normalize_schedule_session(day, raw)
+                if session is not None:
+                    sessions.append(session)
+    ginkgo_log("schedule_week_ok", week=week_no, sessions=len(sessions),
+               duration_ms=int((time.monotonic() - started) * 1000))
+    return sessions
+
+
+def get_schedule(sess, account, now=None):
+    """当前学期/本周课程表缓存；刷新失败时保留同一天的旧缓存到重试冷却结束。"""
+    now = now or datetime.now(TZ8)
+    today = now.strftime("%Y%m%d")
+    now_ts = now.timestamp()
+    with _schedule_cache_lock:
+        cached = copy.deepcopy(_schedule_cache.get(str(account)))
+    if cached and cached.get("today") == today:
+        if now_ts - float(cached.get("fetched_at") or 0) < SCHEDULE_CACHE_SECONDS:
+            return cached
+        if now_ts < float(cached.get("retry_at") or 0):
+            return cached
+    try:
+        term = fetch_current_term(sess)
+        week = str(term.get("theWeek") or "").strip()
+        sessions = fetch_week_sessions(sess, week)
+    except (RateLimitedError, AuthError):
+        raise
+    except Exception as exc:
+        if cached and cached.get("today") == today:
+            cached["retry_at"] = now_ts + SCHEDULE_RETRY_SECONDS
+            with _schedule_cache_lock:
+                _schedule_cache[str(account)] = cached
+            ginkgo_log("schedule_stale_fallback", "WARN", account=account,
+                       today=today, cached_week=cached.get("week"),
+                       error=type(exc).__name__,
+                       detail=_failure_detail(exc, "课程表刷新失败"))
+            return cached
+        ginkgo_log("schedule_refresh_failed", "ERROR", account=account,
+                   today=today, error=type(exc).__name__,
+                   detail=_failure_detail(exc, "课程表刷新失败"))
+        raise
+    fresh = {
+        "today": today,
+        "week": week,
+        "term": term,
+        "sessions": sessions,
+        "fetched_at": now_ts,
+        "retry_at": 0,
+    }
+    with _schedule_cache_lock:
+        _schedule_cache[str(account)] = fresh
+    ginkgo_log("schedule_refresh_ok", account=account, today=today,
+               week=week, sessions=len(sessions), batch=term.get("batchNo"))
+    return fresh
+
+
+def sessions_at(sessions, now=None, pre_margin=SIGNIN_PRE_MARGIN,
+                post_margin=SIGNIN_POST_MARGIN):
+    now = now or datetime.now(TZ8)
+    now_ts = now.timestamp()
+    result = []
+    for session in sessions or []:
+        start = float(session.get("start_at") or 0)
+        end = float(session.get("end_at") or 0)
+        if start and end and start - pre_margin <= now_ts <= end + post_margin:
+            result.append(session)
+    return result
+
+
+def today_sessions(sessions, now=None):
+    now = now or datetime.now(TZ8)
+    today = now.strftime("%Y%m%d")
+    return [s for s in (sessions or []) if str(s.get("date")) == today]
+
+
+def fetch_signin_activities(sess, week_time_id, account=None, course=None):
+    started = time.monotonic()
+    try:
+        payload = _call(sess, "POST", "/student/signIn/getStuSignInList",
+                        body={"weekTimeId": str(week_time_id)},
+                        what="签到活动列表", form=True)
+        data = payload.get("data")
+        if data is None:
+            rows = []
+        elif isinstance(data, list):
+            rows = [row for row in data if isinstance(row, dict)]
+        else:
+            raise UpstreamError("签到活动列表返回结构异常")
+    except Exception as exc:
+        ginkgo_log("activity_query_failed", "ERROR", account=account,
+                   course=course, weekTimeId=week_time_id,
+                   error=type(exc).__name__,
+                   detail=_failure_detail(exc, "签到活动查询失败"))
+        raise
+    ginkgo_log("activity_query_ok", account=account, course=course,
+               weekTimeId=week_time_id, activities=len(rows),
+               duration_ms=int((time.monotonic() - started) * 1000))
+    return rows
+
+
+def _activity_type(activity):
+    try:
+        return int(activity.get("type"))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def activity_item(activity, session):
+    """把 getStuSignInList 的活动转换成现有 signin_jobs 可消费的 item。"""
+    if not isinstance(activity, dict) or not isinstance(session, dict):
+        return None
+    activity_id = activity.get("id")
+    signin_type = _activity_type(activity)
+    if activity_id in (None, "") or signin_type is None:
+        return None
+    course_no = str(session.get("courseNo") or "").strip()
+    course_seq = str(session.get("courseSeq") or "").strip()
+    week_time_id = session.get("weekTimeId")
+    if not course_no or not course_seq or week_time_id in (None, ""):
+        return None
+    link = "%s/course/detail/%s/%s/%s/signin/%s/%s" % (
+        GINKGO, course_no, course_seq, week_time_id, activity_id, signin_type)
+    try:
+        parse_course_url(link)
+    except ValueError:
+        ginkgo_log("activity_invalid_link", "WARN",
+                   activity_id=activity_id, courseNo=course_no, courseSeq=course_seq,
+                   weekTimeId=week_time_id, type=signin_type, link=link)
+        return None
+    start_text = str(activity.get("startTime") or "").strip()
+    end_text = str(activity.get("endTime") or "").strip()
+    ts = _parse_ts(start_text) or float(session.get("start_at") or 0)
+    time_text = ("%s ~ %s" % (start_text, end_text)) if start_text and end_text else _fmt_ts(ts)
+    title = _clip(str(activity.get("title") or "").strip() or "签到活动", 120)
+    return {
+        "kind": "schedule",
+        "key": "S%s" % activity_id,
+        "signin_activity_key": "S%s" % activity_id,
+        "id": str(activity_id),
+        "title": title,
+        "text": title,
+        "ts": ts,
+        "time": time_text,
+        "link": link,
+        "signin_type": signin_type,
+        "signin_type_name": signin_type_label(signin_type),
+        "weekTimeId": week_time_id,
+        "courseNo": course_no,
+        "courseSeq": course_seq,
+        "courseName": str(session.get("courseName") or ""),
+        "startTime": start_text,
+        "endTime": end_text,
+        "signTime": str(activity.get("signTime") or ""),
+        "delStatus": activity.get("delStatus"),
+    }
+
+
+def _activity_order(row):
+    try:
+        activity_id = int(row.get("id") or 0)
+    except (TypeError, ValueError, AttributeError):
+        activity_id = 0
+    return _parse_ts(row.get("startTime")), activity_id
+
+
+def activity_state(activity, session, now=None):
+    """返回 deleted/signed/unsupported/future/ended/invalid/active。"""
+    now = now or datetime.now(TZ8)
+    if not isinstance(activity, dict):
+        return "invalid"
+    if str(activity.get("delStatus")) == "1":
+        return "deleted"
+    if str(activity.get("signTime") or "").strip():
+        return "signed"
+    if str(activity.get("signStatus")) == "3":
+        return "ended"
+    if _activity_type(activity) not in (1, 2):
+        return "unsupported"
+    start = _parse_ts(activity.get("startTime")) or float(session.get("start_at") or 0)
+    end = _parse_ts(activity.get("endTime")) or float(session.get("end_at") or 0)
+    if not start or not end:
+        return "invalid"
+    now_ts = now.timestamp()
+    if now_ts < start:
+        return "future"
+    if now_ts > end:
+        return "ended"
+    return "active"
+
+
+def _poll_schedule_signins(account, now=None):
+    """课程表驱动的自动签到发现；只查当前课程，不查消息列表。"""
+    now = now or datetime.now(TZ8)
+    data = _load_account(account)
+    if not data or not data.get("auto_sign_in") or not data.get("password"):
+        return 0
+    ginkgo_log("auto_poll_start", account=account, now=now.strftime("%Y-%m-%d %H:%M:%S"))
+    sess = get_session(account, data.get("password") or "")
+    schedule = get_schedule(sess, account, now)
+    current = sessions_at(schedule.get("sessions") or [], now)
+    if not current:
+        ginkgo_log("auto_no_current_course", account=account, week=schedule.get("week"),
+                   sessions=len(schedule.get("sessions") or []))
+        return 0
+    ginkgo_log("auto_current_course", account=account, count=len(current),
+               courses=[{"course": s.get("courseName"), "weekTimeId": s.get("weekTimeId"),
+                         "begin": s.get("beginTime"), "end": s.get("endTime")}
+                        for s in current])
+    items = []
+    unsupported = []
+    last_error = None
+    successes = 0
+    for session in current:
+        try:
+            activities = fetch_signin_activities(
+                sess, session["weekTimeId"], account, session.get("courseName"))
+            successes += 1
+        except (RateLimitedError, AuthError):
+            raise
+        except Exception as exc:
+            last_error = exc
+            print("[ginkgo] %s 获取课程 %s 签到活动失败 (%s)"
+                  % (account, session.get("courseName") or session.get("weekTimeId"),
+                     type(exc).__name__))
+            continue
+        for activity in activities:
+            state = activity_state(activity, session, now)
+            ginkgo_log("activity_state", account=account,
+                       course=session.get("courseName"),
+                       weekTimeId=session.get("weekTimeId"),
+                       activity_id=activity.get("id"), title=activity.get("title"),
+                       type=activity.get("type"), state=state,
+                       start=activity.get("startTime"), end=activity.get("endTime"),
+                       signStatus=activity.get("signStatus"),
+                       signTime=activity.get("signTime"),
+                       delStatus=activity.get("delStatus"))
+            if state == "unsupported":
+                item = activity_item(activity, session)
+                if item is not None:
+                    unsupported.append(item)
+                continue
+            if state != "active":
+                continue
+            item = activity_item(activity, session)
+            if item is not None:
+                items.append(item)
+    if last_error is not None and successes == 0:
+        raise last_error
+    if not items and not unsupported:
+        return 0
+
+    def commit(latest):
+        if not latest.get("auto_sign_in"):
+            ginkgo_log("auto_enqueue_skipped", "WARN", account=account,
+                       reason="auto_sign_in turned off before commit")
+            return False
+        for item in items:
+            action, key, job = enqueue_signin(latest, item, "auto", now.timestamp())
+            ginkgo_log("auto_enqueue", account=account, action=action, key=key,
+                       activity_id=item.get("id"), course=item.get("courseName"),
+                       type=item.get("signin_type"), link=item.get("link"),
+                       run_id=(job or {}).get("run_id"))
+        for item in unsupported:
+            enqueue(latest, "control:signin-unsupported:" + item["key"], "control",
+                    "【白果云·签到提示】\n课程：%s\n活动：%s\n"
+                    "签到类型：%s，暂不支持自动提交，请手动处理。\n链接：%s"
+                    % (item.get("courseName") or "未知课程", item.get("title") or "签到活动",
+                       item.get("signin_type_name") or "未知类型", item.get("link") or ""))
+            ginkgo_log("auto_unsupported", "WARN", account=account, key=item.get("key"),
+                       activity_id=item.get("id"), course=item.get("courseName"),
+                       type=item.get("signin_type"), link=item.get("link"))
+    updated = _mutate_account(account, commit, data.get("_generation"))
+    if updated is not None:
+        ginkgo_log("auto_poll_done", account=account, active=len(items),
+                   unsupported=len(unsupported))
+    return (len(items) + len(unsupported)) if updated is not None else 0
+
+
+def find_manual_signin(sess, account, now=None):
+    """手动签到：优先当前课程；无当前课时按今天课程从晚到早查找。"""
+    now = now or datetime.now(TZ8)
+    schedule = get_schedule(sess, account, now)
+    sessions = schedule.get("sessions") or []
+    current = sessions_at(sessions, now)
+    now_ts = now.timestamp()
+    past = [s for s in today_sessions(sessions, now)
+            if float(s.get("end_at") or 0) <= now_ts]
+    candidates = current or sorted(past, key=lambda s: s.get("end_at") or 0,
+                                   reverse=True)
+    ginkgo_log("manual_scan_start", account=account,
+               now=now.strftime("%Y-%m-%d %H:%M:%S"),
+               week=schedule.get("week"), current=len(current),
+               candidates=len(candidates),
+               courses=[{"course": s.get("courseName"),
+                         "weekTimeId": s.get("weekTimeId"),
+                         "begin": s.get("beginTime"),
+                         "end": s.get("endTime")} for s in candidates])
+    active_choice = None
+    latest_choice = None
+    for session in candidates:
+        activities = [row for row in fetch_signin_activities(
+            sess, session["weekTimeId"], account, session.get("courseName"))
+                      if str(row.get("delStatus")) != "1"]
+        for row in activities:
+            order = _activity_order(row)
+            if latest_choice is None or order > _activity_order(latest_choice[0]):
+                latest_choice = (row, session)
+            if activity_state(row, session, now) == "active":
+                if active_choice is None or order > _activity_order(active_choice[0]):
+                    active_choice = (row, session)
+    for choice in (active_choice, latest_choice):
+        if choice is None:
+            continue
+        activity, session = choice
+        item = activity_item(activity, session)
+        if item is not None:
+            ginkgo_log("manual_scan_chosen", account=account,
+                       activity_id=activity.get("id"), course=session.get("courseName"),
+                       weekTimeId=session.get("weekTimeId"),
+                       type=activity.get("type"),
+                       state=activity_state(activity, session, now),
+                       start=activity.get("startTime"), end=activity.get("endTime"),
+                       signTime=activity.get("signTime"), link=item.get("link"))
+            return item, activity, session
+    ginkgo_log("manual_scan_none", "WARN", account=account,
+               candidates=len(candidates))
+    return None, None, None
 
 
 def _normalize_notice(raw):
@@ -1783,13 +2302,13 @@ def _due_keepalive(now_ts, last_fired=0):
 
 def rule_text():
     _, label = current_interval()
-    lines = ["白果云轮询规则（UTC+8）", "━━━━━━━━━━━━"]
+    lines = ["白果云轮询规则（UTC+8）", "━━━━━━━━━━━━", "通知推送："]
     for name, _sec, human in RULE_ROWS:
         lines.append("• %s  %s" % (name, human))
     lines.append("━━━━━━━━━━━━")
-    lines.append("当前档位：%s" % label)
-    lines.append("轮询在「通知推送」或「自动签到」开启时运行；两者都关则停止轮询")
-    lines.append("仅开自动签到（通知推送关闭）时，只在 10 秒档时段轮询，其余时段停止")
+    lines.append("当前通知档位：%s" % label)
+    lines.append("自动签到：按课程表每 10 秒检查当前课程（课前 30 分钟至课后 30 分钟）")
+    lines.append("当前没有课程时不请求签到活动接口；课程表缓存 5 分钟")
     lines.append("通知与签到都关的账号：每天 11:55 / 23:55 各保活探活一次（仅刷新登录态）")
     return "\n".join(lines)
 
@@ -1802,10 +2321,10 @@ HELP_TEXT = (
     "• .ginkgo bind <账号> <密码> 绑定账号（返回学生姓名）\n"
     "• .ginkgo unbind [账号]      解绑账号\n"
     "• .ginkgo status            查看绑定与开关状态\n"
-    "• .ginkgo sign              强制执行最新有效签到活动\n"
+    "• .ginkgo sign              从当前课程表查询并执行签到\n"
     "• .ginkgo notice <N>        查看最新 N 条通知（通知+互动消息）\n"
     "• .ginkgo notice <on|off>   开关通知推送\n"
-    "• .ginkgo auto-sign-in <on|off>  开关自动签到\n"
+    "• .ginkgo auto-sign-in <on|off>  开关自动签到（课程表每 10 秒检查）\n"
     "━━━━━━━━━━━━\n"
     "触发频率限制时会自动关闭推送与签到并通知你\n"
     "每人仅可绑定一个账号"
@@ -1974,6 +2493,8 @@ async def _cmd_bind(channel, msg_type, target_id, user_id, raw_text):
         await _reply(channel, msg_type, target_id, "绑定状态已变化，请重新执行绑定")
         return
 
+    with _schedule_cache_lock:
+        _schedule_cache.pop(str(account), None)
     await _reply(channel, msg_type, target_id,
                  "绑定成功：%s\n通知推送：%s（.ginkgo notice on 开启）\n自动签到：%s（.ginkgo auto-sign-in on 开启）\n%s"
                  % (name or account, _switch_text(data["notice_push"]),
@@ -2003,6 +2524,10 @@ async def _cmd_unbind(channel, msg_type, target_id, user_id, raw_text):
     with _sessions_lock:
         _sessions.pop(account, None)
     _next_check.pop(account, None)
+    _next_signin_check.pop(account, None)
+    _last_signin_check.pop(account, None)
+    with _schedule_cache_lock:
+        _schedule_cache.pop(str(account), None)
     _keepalive_last.pop(account, None)
     _poll_fail.pop(account, None)
     _recovery_notice_at.pop(account, None)
@@ -2021,12 +2546,14 @@ async def _cmd_status(channel, msg_type, target_id, user_id):
     notice_push = bool(mine.get("notice_push"))
     auto_sign_in = bool(mine.get("auto_sign_in"))
     if notice_push or auto_sign_in:
-        if not notice_push and interval != 10:
-            # 仅开自动签到：当前档位暂停轮询，等下一个 10 秒档
-            next_text = "当前档位暂停（仅在 10 秒档时段轮询）"
-        else:
+        parts = []
+        if notice_push:
             left = max(0, int(_next_check.get(account, 0) - now_ts))
-            next_text = "%d 秒后" % left if left else "即将执行"
+            parts.append("通知 %s" % ("%d 秒后" % left if left else "即将执行"))
+        if auto_sign_in:
+            left = max(0, int(_next_signin_check.get(account, 0) - now_ts))
+            parts.append("签到 %s" % ("%d 秒后" % left if left else "即将执行"))
+        next_text = "；".join(parts)
     elif int(mine.get("rate_limited_until") or 0) > now_ts:
         next_text = "未运行（限流冷却中，暂停保活探活）"
     elif not mine.get("password"):
@@ -2053,9 +2580,12 @@ async def _cmd_status(channel, msg_type, target_id, user_id):
         "自动签到：%s" % _switch_text(mine.get("auto_sign_in")),
         "手动签到待执行：%d" % manual_pending,
         "最近手动任务：%s" % (recent_manual.get("status") if recent_manual else "无"),
-        "轮询档位：%s" % label,
-        "下次轮询：%s" % next_text,
+        "通知档位：%s" % label,
+        "签到检查：%s" % ("每 10 秒按课程表检查当前课程" if auto_sign_in else "未开启"),
+        "下次检查：%s" % next_text,
         "上次轮询：%s" % (_fmt_ts(mine.get("last_poll")) or "尚未轮询"),
+        "上次签到检查：%s" % (_fmt_ts(_last_signin_check.get(account)) or "尚未检查"),
+        "签到日志：%s" % _log_path(),
     ]
     until = int(mine.get("rate_limited_until") or 0)
     if until > _now_ts():
@@ -2100,21 +2630,28 @@ async def _cmd_notice_list(channel, msg_type, target_id, user_id, count):
 
 @_serialized_command
 async def _cmd_sign(channel, msg_type, target_id, user_id):
-    """Fetch current messages and durably enqueue the latest valid activity."""
+    """从当前课程表查找活动并持久化手动签到任务，不再读取互动消息。"""
     mine = await asyncio.to_thread(find_by_uid, user_id)
     if not mine:
         await _reply(channel, msg_type, target_id,
                      "尚未绑定账号，使用 .ginkgo bind <账号> <密码> 绑定")
         return
     account = mine.get("account")
+    now = datetime.now(TZ8)
+    ginkgo_log("manual_command_start", account=account, uid=user_id,
+               now=now.strftime("%Y-%m-%d %H:%M:%S"))
     try:
         sess = get_session(account, mine.get("password") or "")
-        _notices, busi = await _network_thread(fetch_all, sess)
+        item, activity, session = await _network_thread(
+            find_manual_signin, sess, account, now)
     except Exception as exc:
         if isinstance(exc, AuthError):
             reason, limited = "账号认证失败，请检查绑定信息或重新绑定", False
         else:
             reason, limited = _exception_reason(exc)
+        ginkgo_log("manual_command_error", "ERROR", account=account,
+                   error=type(exc).__name__, limited=limited,
+                   detail=_failure_detail(exc, reason))
         if limited:
             await _handle_rate_limited(mine, reason)
             await _reply(channel, msg_type, target_id,
@@ -2122,9 +2659,47 @@ async def _cmd_sign(channel, msg_type, target_id, user_id):
         else:
             await _reply(channel, msg_type, target_id, "获取签到活动失败：%s" % reason)
         return
-    item = _latest_signin_activity(busi)
     if not item:
-        await _reply(channel, msg_type, target_id, "没有找到可签到活动")
+        await _reply(channel, msg_type, target_id, "当前课程没有可签到活动")
+        return
+
+    state = activity_state(activity, session, now)
+    ginkgo_log("manual_state", account=account, state=state,
+               activity_id=activity.get("id"), course=session.get("courseName"),
+               weekTimeId=session.get("weekTimeId"), type=activity.get("type"),
+               start=activity.get("startTime"), end=activity.get("endTime"),
+               signTime=activity.get("signTime"), link=item.get("link"))
+    if state == "signed":
+        await _reply(channel, msg_type, target_id,
+                     "白果云签到活动\n课程：%s\n标题：%s\n状态：已签到（%s）\n链接：%s" % (
+                         session.get("courseName") or "未知课程",
+                         _clip(item.get("title") or "(无标题)", 120),
+                         activity.get("signTime") or "时间未知", item.get("link") or ""))
+        return
+    if state == "future":
+        await _reply(channel, msg_type, target_id,
+                     "白果云签到活动\n课程：%s\n标题：%s\n状态：签到尚未开始（%s）\n链接：%s" % (
+                         session.get("courseName") or "未知课程",
+                         _clip(item.get("title") or "(无标题)", 120),
+                         activity.get("startTime") or "时间未知", item.get("link") or ""))
+        return
+    if state == "ended":
+        await _reply(channel, msg_type, target_id,
+                     "白果云签到活动\n课程：%s\n标题：%s\n状态：签到已结束（%s）\n链接：%s" % (
+                         session.get("courseName") or "未知课程",
+                         _clip(item.get("title") or "(无标题)", 120),
+                         activity.get("endTime") or "时间未知", item.get("link") or ""))
+        return
+    if state == "deleted":
+        await _reply(channel, msg_type, target_id, "该签到活动已删除")
+        return
+    if state == "unsupported":
+        await _reply(channel, msg_type, target_id,
+                     "该签到类型暂不支持自动提交：%s" % (
+                         item.get("signin_type_name") or _signin_type_label(item.get("signin_type"))))
+        return
+    if state != "active":
+        await _reply(channel, msg_type, target_id, "签到活动时间信息异常，未创建任务")
         return
 
     outcome = {}
@@ -2153,16 +2728,16 @@ async def _cmd_sign(channel, msg_type, target_id, user_id):
         result_text = "已创建持久化手动签到任务并立即调度"
     else:
         result_text = "任务状态异常，未创建手动签到任务，请稍后重试"
-    old_hint = ""
-    if item.get("ts") and _now_ts() - item["ts"] > 86400:
-        old_hint = "\n提示：该活动距今较久，可能已结束"
-        if action in ("created", "reset"):
-            old_hint += "，仍已按手动签到入队"
+    ginkgo_log("manual_enqueue", account=account, action=action, key=key,
+               activity_id=item.get("id"), course=session.get("courseName"),
+               type=item.get("signin_type"), link=item.get("link"),
+               run_id=(job or {}).get("run_id"))
     await _reply(channel, msg_type, target_id,
-                 "白果云签到活动\n标题：%s\n签到类型：%s\n时间：%s\n链接：%s\n%s%s" % (
+                 "白果云签到活动\n课程：%s\n标题：%s\n签到类型：%s\n时间：%s\n链接：%s\n%s" % (
+                     session.get("courseName") or "未知课程",
                      _clip(item.get("title") or "(无标题)", 120),
                      item.get("signin_type_name") or _signin_type_label(item.get("signin_type")),
-                     item.get("time") or "未知", item.get("link") or "", result_text, old_hint))
+                     item.get("time") or "未知", item.get("link") or "", result_text))
 
 
 async def _cmd_notice_switch(channel, msg_type, target_id, user_id, value):
@@ -2193,7 +2768,7 @@ async def _cmd_notice_switch(channel, msg_type, target_id, user_id, value):
         if manual_pending:
             suffix = "，手动签到任务仍继续执行"
         elif mine.get("auto_sign_in"):
-            suffix = "，因自动签到仍开启，将在 10 秒档时段轮询"
+            suffix = "，自动签到将按课程表每 10 秒检查当前课程"
         else:
             suffix = "，轮询已停止（每天 11:55 / 23:55 保活探活）"
         await _reply(channel, msg_type, target_id, "已关闭通知推送" + suffix)
@@ -2219,18 +2794,19 @@ async def _cmd_auto_sign_in(channel, msg_type, target_id, user_id, value):
         await _reply(channel, msg_type, target_id, "绑定状态已变化，请重试")
         return
     if mine["auto_sign_in"]:
-        _next_check[account] = 0
+        _next_signin_check[account] = 0
         await _reply(channel, msg_type, target_id,
-                     "已开启自动签到：发现「你收到来自 xxxxx 的签到」类互动消息时自动签到，结果私聊告知"
+                     "已开启自动签到：按课程表每 10 秒检查当前课程，发现签到活动后自动提交，结果私聊告知"
                      + _cooldown_warning(mine))
     else:
+        _next_signin_check.pop(account, None)
         manual_pending = any(signin_source(job) == "manual"
                              and job.get("status") in ("pending", "running")
                              for job in mine.get("signin_jobs", {}).values())
         if manual_pending:
             suffix = "，手动签到任务仍继续执行"
         elif mine.get("notice_push"):
-            suffix = "，因通知推送仍开启，轮询继续"
+            suffix = "，通知推送继续运行"
         else:
             suffix = "，轮询已停止（每天 11:55 / 23:55 保活探活）"
         await _reply(channel, msg_type, target_id, "已关闭自动签到" + suffix)
@@ -2315,6 +2891,8 @@ async def _handle_ginkgo(channel, msg_type, target_id, user_id, raw_text):
 
 # ==================== 轮询与推送 ====================
 _next_check = {}
+_next_signin_check = {}            # account -> 下一次课程签到检查时间
+_last_signin_check = {}            # account -> 最近一次课程签到检查时间（仅展示）
 _keepalive_last = {}  # account -> 最近已触发的保活时段戳（通知与签到都关的账号用）
 _running = {}                      # account -> asyncio.Task（防止同一账号重叠轮询）
 
@@ -2346,7 +2924,7 @@ def _cooldown_warning(data):
 
 
 def _poll_account(account, keepalive=False):
-    """Fetch only if enabled, then commit discovery and durable work atomically.
+    """只负责通知取数与 seen 水位；签到已改走课程表轮询。
 
     keepalive=True 时（账号两个开关都关）只做一次取数探活以刷新登录态，
     不写发现水位/seen_keys，避免用户重新开启推送后丢失期间的通知。
@@ -2354,7 +2932,7 @@ def _poll_account(account, keepalive=False):
     data = _load_account(account)
     if not data:
         return None
-    enabled = data.get("notice_push") or data.get("auto_sign_in")
+    enabled = bool(data.get("notice_push"))
     if not enabled and not keepalive:
         return None
     password = data.get("password") or ""
@@ -2366,10 +2944,9 @@ def _poll_account(account, keepalive=False):
     def commit(latest):
         # Switches may change while the upstream request is in flight. Never
         # restore them from this snapshot, and don't consume disabled arrivals.
-        if not (latest.get("notice_push") or latest.get("auto_sign_in")):
+        if not latest.get("notice_push"):
             return False
-        discover(latest, _annotate_signin_items(notices + busi),
-                           _notice_push_text, _now_ts())
+        discover(latest, notices + busi, _notice_push_text, _now_ts())
     return _mutate_account(account, commit, data.get("_generation"))
 
 
@@ -2527,6 +3104,8 @@ def _pause_state(data, reason):
             % (reason, RATE_LIMIT_COOLDOWN // 60))
     enqueue(data, "control:limited:" + _uuid.uuid4().hex, "control", text)
     audit(data, "rate_limited", data["account"], reason=str(reason))
+    ginkgo_log("rate_limited_pause", "ERROR", account=data.get("account"),
+               reason=reason, cooldown_seconds=RATE_LIMIT_COOLDOWN)
 
 
 async def _handle_rate_limited(data, exc):
@@ -2539,6 +3118,7 @@ async def _handle_rate_limited(data, exc):
     result = await asyncio.to_thread(_mutate_account, account,
         lambda latest: _pause_state(latest, reason), data.get("_generation"))
     _next_check.pop(account, None)
+    _next_signin_check.pop(account, None)
     return result
 
 
@@ -2645,6 +3225,14 @@ async def _run_signin_jobs(account):
                 await asyncio.to_thread(_mutate_account, account,
                     lambda data: abandon_signin_claim(data, key, claim), latest["_generation"])
             return
+        item = job.get("item") if isinstance(job.get("item"), dict) else {}
+        ginkgo_log("signin_attempt_start", account=account, key=key,
+                   activity_id=item.get("id"), course=item.get("courseName"),
+                   type=item.get("signin_type"), attempt=job.get("attempts", 0),
+                   source=signin_source(job), link=item.get("link"),
+                   run_id=job.get("run_id"))
+        _ok = False
+        payload = None
         try:
             result = await _network_thread(
                 call_sign_in_api, account, current.get("password") or "",
@@ -2658,7 +3246,24 @@ async def _run_signin_jobs(account):
         except Exception as exc:
             message, limited = _exception_reason(exc)
             payload = None
+            ginkgo_log("signin_transport_error", "ERROR", account=account,
+                       key=key, activity_id=item.get("id"),
+                       attempt=job.get("attempts", 0), error=type(exc).__name__,
+                       detail=_failure_detail(exc, message))
+        commit = payload.get("commit") if isinstance(payload, dict) else None
+        ginkgo_log("signin_transport_result", "INFO" if (isinstance(commit, dict)
+                   and commit.get("success") is True and not limited) else "WARN",
+                   account=account, key=key, activity_id=item.get("id"),
+                   course=item.get("courseName"), type=item.get("signin_type"),
+                   attempt=job.get("attempts", 0), ok=_ok,
+                   limited=limited, commit_success=(commit.get("success")
+                                                    if isinstance(commit, dict) else None),
+                   reason=message,
+                   code_present=bool(payload.get("signInCode")) if isinstance(payload, dict) else False,
+                   status=payload.get("status") if isinstance(payload, dict) else None)
         if limited:
+            ginkgo_log("signin_rate_limited", "ERROR", account=account, key=key,
+                       attempt=job.get("attempts", 0), reason=message)
             await _handle_rate_limited(latest, message)
             return
         await asyncio.to_thread(_mutate_account, account,
@@ -2666,7 +3271,38 @@ async def _run_signin_jobs(account):
             latest["_generation"])
 
 
-async def _poll_and_push(data, sem=None, do_poll=True, keepalive=False):
+async def _handle_poll_error(account, exc, current, keepalive=False, track=True):
+    """通知/签到失败分类；track=False 时不污染通知的恢复状态。"""
+    reason, limited = _exception_reason(exc)
+    ginkgo_log("poll_error", "ERROR" if limited else "WARN",
+               account=account, operation=("notice" if track else "signin"),
+               error=type(exc).__name__, limited=limited,
+               detail=_failure_detail(exc, reason))
+    if track:
+        notified = bool(limited or (isinstance(exc, AuthError) and not keepalive))
+        _note_poll_failure(account, exc, reason, keepalive, notified=notified)
+    else:
+        print("[ginkgo] %s 签到轮询失败 (%s): %s"
+              % (account, type(exc).__name__, _failure_detail(exc, reason)))
+    if limited:
+        await _handle_rate_limited(current, reason)
+        _next_signin_check.pop(account, None)
+        return
+    if isinstance(exc, AuthError):
+        # 保活探活失败不打扰用户；正常轮询失败会推送"登录失败"
+        if not keepalive:
+            await asyncio.to_thread(_mutate_account, account,
+                lambda latest: enqueue(latest,
+                    "control:auth:" + str(int(_now_ts() // 600)), "control",
+                    "【白果云·登录失败】\n%s\n如已修改密码请重新绑定" % reason),
+                current["_generation"])
+            _next_check[account] = _now_ts() + 600
+            _next_signin_check[account] = _now_ts() + 600
+        return
+
+
+async def _poll_and_push(data, do_notice_poll=True, do_signin_poll=False,
+                         keepalive=False):
     """Serialize account network work; all callers share the global budget."""
     account = data.get("account")
     try:
@@ -2676,30 +3312,27 @@ async def _poll_and_push(data, sem=None, do_poll=True, keepalive=False):
                 if not current or current["_generation"] != data.get("_generation"):
                     return
                 await _deliver_outbox(account)
-                if do_poll:
+                notice_ok = False
+                notice_failed = False
+                if do_notice_poll:
                     try:
                         outcome = await _network_thread(_poll_account, account, keepalive)
                         if outcome:
                             # 只有真的完成取数才算成功；被开关变化跳过（None）不算恢复
-                            await _note_poll_recovered(account, current)
+                            notice_ok = True
                     except Exception as exc:
-                        reason, limited = _exception_reason(exc)
-                        if limited:
-                            _note_poll_failure(account, exc, reason, keepalive, notified=True)
-                            await _handle_rate_limited(current, reason)
-                        elif isinstance(exc, AuthError):
-                            # 保活探活失败不打扰用户；正常轮询失败会推送"登录失败"
-                            _note_poll_failure(account, exc, reason, keepalive,
-                                               notified=not keepalive)
-                            if not keepalive:
-                                await asyncio.to_thread(_mutate_account, account,
-                                    lambda latest: enqueue(latest,
-                                        "control:auth:" + str(int(_now_ts() // 600)), "control",
-                                        "【白果云·登录失败】\n%s\n如已修改密码请重新绑定" % reason), current["_generation"])
-                                _next_check[account] = _now_ts() + 600
-                        else:
-                            _note_poll_failure(account, exc, reason, keepalive)
+                        notice_failed = True
+                        await _handle_poll_error(account, exc, current, keepalive)
                     await _deliver_outbox(account)
+                if do_signin_poll:
+                    try:
+                        await _network_thread(_poll_schedule_signins, account)
+                    except Exception as exc:
+                        # 签到失败不参与通知侧的"已恢复"判定。
+                        await _handle_poll_error(account, exc, current, keepalive,
+                                                 track=False)
+                if notice_ok and not notice_failed:
+                    await _note_poll_recovered(account, current)
                 await _run_signin_jobs(account)
                 await _deliver_outbox(account)
     except Exception as exc:
@@ -2709,7 +3342,7 @@ async def _poll_and_push(data, sem=None, do_poll=True, keepalive=False):
 
 async def monitor_loop():
     """One-second durable retry scheduling, independent from discovery intervals."""
-    print("[ginkgo] 白果云通知轮询已启动（并发上限 %d）" % ACCOUNT_CONCURRENCY)
+    print("[ginkgo] 白果云通知/签到轮询已启动（并发上限 %d）" % ACCOUNT_CONCURRENCY)
     try:
         while True:
             try:
@@ -2726,10 +3359,9 @@ async def monitor_loop():
                         continue
                     notice_push = bool(data.get("notice_push"))
                     auto_sign_in = bool(data.get("auto_sign_in"))
-                    enabled = notice_push or auto_sign_in
                     keepalive = False
                     keepalive_slot = None
-                    if not enabled:
+                    if not notice_push and not auto_sign_in:
                         # 通知与签到都关：不常规轮询，仅每天 11:55 / 23:55 各保活探活
                         # 一次（每次时段有 KEEPALIVE_GRACE 秒宽限，跨重启可补触发；
                         # 限流冷却期内跳过，避免破坏限流自停）
@@ -2738,25 +3370,39 @@ async def monitor_loop():
                             keepalive_slot = _due_keepalive(now, _keepalive_last.get(account, 0))
                             if keepalive_slot:
                                 keepalive = True
-                    elif not notice_push and interval != 10:
-                        # 仅开自动签到（通知推送关闭）：只在 10 秒档时段轮询，
-                        # 其余时段停止轮询（签到活动只在上课时段出现）
-                        enabled = False
-                    do_poll = bool((enabled or keepalive) and now >= _next_check.get(account, 0))
-                    if not enabled and not keepalive:
+
+                    notice_due = False
+                    if notice_push:
+                        if now >= _next_check.get(account, 0):
+                            notice_due = True
+                            _next_check[account] = now + interval
+                    elif not auto_sign_in and keepalive:
+                        if now >= _next_check.get(account, 0):
+                            notice_due = True
+                            _next_check[account] = now + interval
+                    else:
                         _next_check.pop(account, None)
-                    if not do_poll and not has_due(data, now):
+
+                    signin_due = False
+                    if auto_sign_in:
+                        if now >= _next_signin_check.get(account, 0):
+                            signin_due = True
+                            _next_signin_check[account] = now + SIGNIN_POLL_SECONDS
+                            _last_signin_check[account] = now
+                    else:
+                        _next_signin_check.pop(account, None)
+
+                    if not notice_due and not signin_due and not has_due(data, now):
                         continue
-                    if do_poll:
-                        _next_check[account] = now + interval
-                        if keepalive_slot:
-                            # 确认本次真的会执行取数探活（通过 _next_check 检查）后才登记
-                            # 槽位；先登记后跳过的旧写法会让该时段当天不再补触发
-                            _keepalive_last[account] = keepalive_slot
-                            print("[ginkgo] %s [%s] 触发保活探活（通知与签到都关）"
-                                  % (account, _stamp()))
+                    if notice_due and keepalive_slot:
+                        # 确认本次真的会执行取数探活（通过 _next_check 检查）后才登记
+                        # 槽位；先登记后跳过的旧写法会让该时段当天不再补触发
+                        _keepalive_last[account] = keepalive_slot
+                        print("[ginkgo] %s [%s] 触发保活探活（通知与签到都关）"
+                              % (account, _stamp()))
                     _running[account] = asyncio.create_task(
-                        _poll_and_push(data, do_poll=do_poll, keepalive=keepalive))
+                        _poll_and_push(data, do_notice_poll=notice_due,
+                                       do_signin_poll=signin_due, keepalive=keepalive))
             except Exception as exc:
                 print("[ginkgo] 轮询调度异常 (%s)" % type(exc).__name__)
             await asyncio.sleep(1)
