@@ -14,9 +14,9 @@ FROM_NAME = os.environ.get("AKAROS_MAIL_FROM_NAME", "白花").strip() or "白花
 TIMEOUT = (15, 90)
 
 HELP_TEXT = (
-    "Akaros 邮件\n"
+    "Rossi Mail\n"
     "━━━━━━━━━━━━\n"
-    "在 chat 模式下，可以要求白花查看 Akaros 收件箱、读取邮件或发送邮件。\n"
+    "在 chat 模式下，可以要求白花查看 Rossi 收件箱、读取邮件或发送邮件。\n"
     "发件地址固定为 shirobana@akaros.si；支持纯文本和可选 HTML 正文。"
 )
 
