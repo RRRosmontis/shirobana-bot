@@ -117,11 +117,18 @@ async def chat_help(uid: int, key: str | None = None, include_admin: bool = Fals
               "保持准确，不添加不存在的功能，不要逐字照搬命令列表，"
               "可以保留必要命令作为示例。不要以‘需要我……吗’等套路问句结尾。"
             + ("\n用户指定了模块：" + key if key else "")
+            + "\n\n涉及白花的个人邮箱时，统一称为「Rossi Mail」，"
+              "地址仍是 shirobana@akaros.si；不要写成 Akaros Mail 或 Akaros 邮箱。"
             + "\n\n能力资料：\n" + facts
         )
         import skill_runtime
         with skill_runtime.skill_session("help", output_mode="text"):
             raw = await engine.call_deepseek(prompt, "请生成帮助正文，只输出正文。", 0)
-        return raw.strip()[:3900] if raw and raw.strip() else fallback
+        text = raw.strip() if raw and raw.strip() else fallback
+        text = (text.replace("Akaros Mail", "Rossi Mail")
+                    .replace("Akaros 邮箱", "Rossi Mail")
+                    .replace("Akaros 收件箱", "Rossi 收件箱")
+                    .replace("Akaros", "Rossi"))
+        return text[:3900]
     except Exception:
         return fallback
