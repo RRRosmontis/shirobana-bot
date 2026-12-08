@@ -20,8 +20,7 @@ SERVICES = (
     Service("mail", "邮件", "绑定邮箱、读取邮件、发送邮件和接收新邮件通知"),
     Service("live", "直播", "关注直播间并接收开播通知"),
     Service("ginkgo", "白果云", "课程通知、课程表签到和自动签到"),
-    Service("schedule", "定时提醒", "创建一次性或重复定时任务，并查看或取消"),
-    Service("notebook", "备忘录与待办", "长期保存笔记，并管理带期限的个人约定"),
+    Service("notebook", "备忘录、待办与定时提醒", "长期保存笔记、管理待办，并创建和查看定时提醒"),
     Service("my", "身份与设置", "管理统一身份、平台绑定和推送开关"),
     Service("chat", "聊天与记忆", "自然聊天、长期记忆、历史整理和主动对话"),
     Service("server", "服务器", "服务器状态与管理", True),
@@ -52,6 +51,10 @@ def _legacy_help(item: Service) -> str:
     if item.key == "akaros_mail":
         import importlib
         return importlib.import_module("for-bot_mail").HELP_TEXT
+    if item.key == "notebook":
+        import notebook
+        import scheduler
+        return notebook.HELP_TEXT.rstrip() + "\n\n" + scheduler.HELP_TEXT
     if item.key == "my":
         import identity_cmd
         return identity_cmd.MY_HELP_TEXT
