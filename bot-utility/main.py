@@ -200,13 +200,15 @@ def make_tg_handler(tg_channel: TGChannel):
                 include_admin = tg_channel.is_admin(uid)
                 mode = ModeStore().get_mode("tg", uid, group_id)
                 if mode == "chat":
-                    content = await help_ui.chat_help(uid, None, include_admin)
+                    content = await help_ui.chat_help(
+                        uid, None, include_admin, exclude=TG_HELP_EXCLUDE)
                 else:
-                    content = help_ui.command_index(include_admin)
+                    content = help_ui.command_index(
+                        include_admin, exclude=TG_HELP_EXCLUDE)
                 await bot.send_message(
                     message.chat.id,
                     content,
-                    reply_markup=_help_keyboard(include_admin),
+                    reply_markup=_help_keyboard(include_admin, TG_HELP_EXCLUDE),
                 )
                 return
 
@@ -225,13 +227,19 @@ def make_tg_handler(tg_channel: TGChannel):
 
 
 # ---------------- Telegram Help buttons ----------------
-def _help_keyboard(include_admin: bool):
+TG_HELP_EXCLUDE = ("my",)
+
+
+def _help_keyboard(include_admin: bool, exclude=()):
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    excluded = set(exclude)
     rows, row = [], []
     for index, item in enumerate(help_ui.SERVICES, 1):
         if item.admin and not include_admin:
             continue
-        row.append(InlineKeyboardButton(text=item.title, callback_data=f"help:{index}"))
+        if item.key in excluded:
+            continue
+        row.append(InlineKeyboardButton(text=item.title, callback_data=f"help:{item.key}"))
         if len(row) == 3:
             rows.append(row)
             row = []
@@ -247,6 +255,9 @@ def make_tg_help_callback(tg_channel: TGChannel):
         item = help_ui.service((callback.data or "").split(":", 1)[-1])
         if item is None:
             await callback.answer("这个帮助入口已经失效")
+            return
+        if item.key in TG_HELP_EXCLUDE:
+            await callback.answer("这个帮助入口已经隐藏")
             return
         ns_uid = TGChannel.ns_user(callback.from_user.id)
         uid = identity.resolve("tg", ns_uid) or identity.ensure_tg(ns_uid, tg_channel.tg_username)
@@ -265,7 +276,7 @@ def make_tg_help_callback(tg_channel: TGChannel):
         await bot.send_message(
             chat.id,
             content,
-            reply_markup=_help_keyboard(include_admin),
+            reply_markup=_help_keyboard(include_admin, TG_HELP_EXCLUDE),
         )
     return on_help
 

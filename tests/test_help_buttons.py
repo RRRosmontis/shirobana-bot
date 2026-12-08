@@ -50,12 +50,21 @@ class TelegramHelpTests(unittest.IsolatedAsyncioTestCase):
         chat_help.assert_not_awaited()
         dispatch.assert_not_awaited()
 
+    async def test_tg_root_help_hides_identity_entry(self):
+        bot, _chat_help, _dispatch = await self.run_root_help("command")
+        content = bot.send_message.await_args.args[1]
+        self.assertNotIn("身份与设置", content)
+        buttons = [button.text for row in
+                   bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
+                   for button in row]
+        self.assertNotIn("身份与设置", buttons)
+
     async def test_chat_root_help_has_buttons_and_skips_legacy_dispatch(self):
         bot, chat_help, dispatch = await self.run_root_help("chat")
         kwargs = bot.send_message.await_args.kwargs
         self.assertIsNotNone(kwargs.get("reply_markup"))
         self.assertEqual(bot.send_message.await_args.args[1], "chat help")
-        chat_help.assert_awaited_once_with(1, None, True)
+        chat_help.assert_awaited_once_with(1, None, True, exclude=("my",))
         dispatch.assert_not_awaited()
 
     async def test_chat_help_callback_keeps_buttons_and_mode_aware_content(self):

@@ -29,19 +29,22 @@ SERVICES = (
 )
 
 
-def service(key: str):
+def service(key: str, exclude=()):
     key = key.lower()
-    for index, item in enumerate(SERVICES, 1):
+    excluded = set(exclude)
+    items = [item for item in SERVICES if item.key not in excluded]
+    for index, item in enumerate(items, 1):
         if key in (item.key, str(index)):
             return item
     return None
 
 
-def command_index(include_admin: bool = False) -> str:
+def command_index(include_admin: bool = False, exclude=()) -> str:
+    excluded = set(exclude)
+    items = [item for item in SERVICES
+             if item.key not in excluded and (include_admin or not item.admin)]
     lines = ["服务列表", "━━━━━━━━━━━━"]
-    for index, item in enumerate(SERVICES, 1):
-        if item.admin and not include_admin:
-            continue
+    for index, item in enumerate(items, 1):
         lines.append(f"{index}. {item.title}：.{item.key} help")
     lines += ["━━━━━━━━━━━━", "TG 可点击下方按钮；QQ 可发送 .help <编号>"]
     return "\n".join(lines)
@@ -78,31 +81,35 @@ def _legacy_help(item: Service) -> str:
     return getattr(module, "HELP_TEXT", f"使用 .{item.key} help 查看帮助")
 
 
-def command_help(key: str | None = None, include_admin: bool = False) -> str:
+def command_help(key: str | None = None, include_admin: bool = False,
+                 exclude=()) -> str:
     if not key:
-        return command_index(include_admin)
-    item = service(key)
+        return command_index(include_admin, exclude)
+    item = service(key, exclude)
     if item is None or (item.admin and not include_admin):
-        return command_index(include_admin)
+        return command_index(include_admin, exclude)
     return _legacy_help(item)
 
 
-def _chat_fallback(key: str | None, include_admin: bool) -> str:
-    if key:
+def _chat_fallback(key: str | None, include_admin: bool, exclude=()) -> str:
+    excluded = set(exclude)
+    if key and key not in excluded:
         item = service(key)
         if item and (include_admin or not item.admin):
             return f"「{item.title}」可以{item.summary}。你想做什么，直接用自己的话告诉我就好。"
     lines = ["可以陪你聊天，也能处理这些工具："]
-    lines += [f"• {x.title}：{x.summary}" for x in SERVICES if include_admin or not x.admin]
+    lines += [f"• {x.title}：{x.summary}" for x in SERVICES
+              if (include_admin or not x.admin) and x.key not in excluded]
     lines.append("直接说你想做什么就行。")
     return "\n".join(lines)
 
 
-async def chat_help(uid: int, key: str | None = None, include_admin: bool = False) -> str:
-    fallback = _chat_fallback(key, include_admin)
+async def chat_help(uid: int, key: str | None = None, include_admin: bool = False,
+                    exclude=()) -> str:
+    fallback = _chat_fallback(key, include_admin, exclude)
     try:
         from chat import engine
-        facts = command_help(key, include_admin)
+        facts = command_help(key, include_admin, exclude)
         prompt = (
             engine.user_persona_prompt(uid)
             + "\n\n请把下面的能力说明自然地说给用户听。主帮助直接说明你能做什么，"

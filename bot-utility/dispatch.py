@@ -169,7 +169,9 @@ async def handle_message(channel, msg_type, user_id, target_id, raw_text, image_
             await identity_cmd.handle_my(channel, msg_type, target_id, user_id, None, arg)
             return
         if low == ".help" or low.startswith(".help "):
-            await send_message(channel, msg_type, target_id, help_ui.command_help())
+            exclude = ("my",) if channel.name == "tg" else ()
+            await send_message(channel, msg_type, target_id,
+                               help_ui.command_help(exclude=exclude))
             return
         if low == ".setting" or low.startswith(".setting "):
             await mode_commands.handle_setting(channel, msg_type, None, target_id, raw_text)
@@ -228,10 +230,13 @@ async def handle_message(channel, msg_type, user_id, target_id, raw_text, image_
                 await send_message(channel, msg_type, target_id, "该指令仅管理员可用")
         else:
             mode = ModeStore().get_mode(channel.name, user_id, group_id)
+            exclude = ("my",) if channel.name == "tg" else ()
             if mode == "chat":
-                content = await help_ui.chat_help(user_id, arg or None, channel.is_admin(user_id))
+                content = await help_ui.chat_help(
+                    user_id, arg or None, channel.is_admin(user_id), exclude=exclude)
             else:
-                content = help_ui.command_help(arg or None, channel.is_admin(user_id))
+                content = help_ui.command_help(
+                    arg or None, channel.is_admin(user_id), exclude=exclude)
             await send_message(channel, msg_type, target_id, content)
         return
 
