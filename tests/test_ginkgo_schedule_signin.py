@@ -68,6 +68,16 @@ class GinkgoScheduleParsingTest(unittest.TestCase):
         self.assertEqual(route["weekTimeId"], "2134383")
         self.assertIsNone(ginkgo.activity_item(_activity(activity_id="bad"), session))
 
+    def test_receipt_distinguishes_course_from_activity_title(self):
+        session = _session(course_no="35360542", week_time_id=2138439, name="公司金融")
+        item = ginkgo.activity_item(_activity(activity_id=71521), session)
+        item["title"] = "15"
+        text = ginkgo.receipt_text(item, True, "签到成功",
+                                   {"signInCode": "2088"}, 1, "auto")
+        self.assertIn("课程：公司金融", text)
+        self.assertIn("活动标题：15", text)
+        self.assertNotIn("课程：15", text)
+
     def test_activity_state_filters(self):
         session = _session()
         now = datetime(2026, 11, 26, 9, 30, tzinfo=ginkgo.TZ8)

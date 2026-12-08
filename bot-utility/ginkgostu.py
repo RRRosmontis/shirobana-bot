@@ -360,9 +360,12 @@ def retry_receipt_text(job, reason, attempt):
     job = job if isinstance(job, dict) else {}
     item = job.get("item") if isinstance(job.get("item"), dict) else {}
     title = str(item.get("title") or "").strip()
+    course = str(item.get("courseName") or "").strip()
     lines = ["【白果云·%s签到进度】" % ("手动" if signin_source(job) == "manual" else "自动")]
+    if course:
+        lines.append("课程：%s" % course[:120])
     if title:
-        lines.append("活动：%s" % title[:120])
+        lines.append("活动标题：%s" % title[:120])
     lines.append("签到类型：%s" % signin_type_name(item))
     lines.append("第 %d/%d 次尝试失败" % (attempt, MAX_SIGNIN_ATTEMPTS))
     lines.append("原因：%s" % str(reason or "未返回明确提交成功结果")[:300])
@@ -385,9 +388,12 @@ def receipt_text(item, ok, message, payload=None, attempts=None, source="auto"):
     item = item if isinstance(item, dict) else {}
     payload = payload if isinstance(payload, dict) else {}
     title = str(payload.get("title") or item.get("title") or "").strip()
+    course = str(item.get("courseName") or "").strip()
     lines = ["【白果云·%s签到】" % ("手动" if source == "manual" else "自动")]
+    if course:
+        lines.append("课程：%s" % course[:120])
     if title:
-        lines.append("活动：%s" % title[:120])
+        lines.append("活动标题：%s" % title[:120])
     lines.append("签到类型：%s" % signin_type_name(item, payload))
     lines.append("结果：%s" % ("签到成功" if ok else "签到失败"))
     reason = str(message or ("提交已确认成功" if ok else "未返回明确成功结果"))[:300]
