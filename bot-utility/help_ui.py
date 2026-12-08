@@ -18,7 +18,6 @@ SERVICES = (
     Service("bilibili", "Bilibili", "按 BV 号获取视频并以文件发送"),
     Service("jm", "JM", "搜索、下载并发送 JM 作品"),
     Service("mail", "邮件", "绑定邮箱、读取邮件、发送邮件和接收新邮件通知"),
-    Service("akaros_mail", "Akaros 邮件", "使用白花 Akaros 邮箱收发邮件"),
     Service("live", "直播", "关注直播间并接收开播通知"),
     Service("ginkgo", "白果云", "课程通知、课程表签到和自动签到"),
     Service("schedule", "定时提醒", "创建一次性或重复定时任务，并查看或取消"),
